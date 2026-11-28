@@ -176,7 +176,8 @@ dev = [
 package = true
 
 [tool.setuptools]
-packages = ["graphify", "graphify.extractors", "graphify.exporters"]
+# fork:plugins - graphify.plugins is the fork's language-plugin package.
+packages = ["graphify", "graphify.extractors", "graphify.exporters", "graphify.plugins"]
 include-package-data = false
 
 [tool.setuptools.package-data]

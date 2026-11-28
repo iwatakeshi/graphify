@@ -20,6 +20,7 @@ so merges from upstream stay mechanical.
 | `graphify/extract.py` | last statement before `if __name__ == "__main__":`: `_fork_plugins_project_into("graphify.extract")` |
 | `graphify/build.py` | last statement: `_fork_plugins_project_into("graphify.build")` |
 | `graphify/rcfile.py` | `parse_language_value` falls back to plugin names; `cache_salt` appends the plugin fingerprint; `activate_language_overrides` loads the scan root's trusted project plugins first |
+| `pyproject.toml` | `graphify.plugins` added to `[tool.setuptools] packages` (without it a non-editable install has no plugin system) |
 | `tests/conftest.py` | sets `GRAPHIFY_NO_PLUGINS=1` so the suite ignores your personal plugins |
 
 The three hook lines must stay the **last** top-level statement of their

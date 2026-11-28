@@ -675,3 +675,18 @@ def test_spawned_worker_loads_the_parents_project(plugin_env, monkeypatch):
     monkeypatch.setenv(project_mod.ROOT_ENV, root_env)
     registry.ensure_discovered()
     assert plugin_for_path("a.pj").name == "proj"
+
+
+def test_every_package_directory_ships_in_the_distribution():
+    # pyproject lists packages explicitly; a package missing from the list is
+    # silently absent from a non-editable install (`No module named graphify.plugins`).
+    import tomllib
+    repo = Path(__file__).resolve().parents[1]
+    listed = set(tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+                 ["tool"]["setuptools"]["packages"])
+    on_disk = {
+        ".".join(p.parent.relative_to(repo).parts)
+        for p in (repo / "graphify").rglob("__init__.py")
+        if "__pycache__" not in p.parts
+    }
+    assert on_disk <= listed, f"missing from [tool.setuptools] packages: {sorted(on_disk - listed)}"
