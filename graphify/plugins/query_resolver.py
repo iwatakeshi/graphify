@@ -49,21 +49,35 @@ class _Files:
 
     def __init__(self) -> None:
         self.keys: set[str] = set()
+        # Keys by file name, so a lookup that misses the exact spelling only
+        # compares paths ending in the same name instead of every file in the
+        # corpus (a miss is common: imports of modules outside the corpus).
+        self._by_name: dict[str, set[str]] = defaultdict(set)
+        self._found: dict[str, frozenset[str]] = {}
 
     def add(self, source_file: str) -> str:
         key = _norm(source_file)
-        self.keys.add(key)
+        if key not in self.keys:
+            self.keys.add(key)
+            self._by_name[os.path.basename(key)].add(key)
+            self._found.clear()
         return key
 
-    def find(self, path: str) -> set[str]:
+    def find(self, path: str) -> frozenset[str]:
         want = _norm(path)
+        hit = self._found.get(want)
+        if hit is not None:
+            return hit
         if want in self.keys:
-            return {want}
-        return {
-            k for k in self.keys
-            if not os.path.isabs(k) and want.endswith(os.sep + k)
-            or os.path.isabs(k) and not os.path.isabs(want) and k.endswith(os.sep + want)
-        }
+            hit = frozenset({want})
+        else:
+            hit = frozenset(
+                k for k in self._by_name.get(os.path.basename(want), ())
+                if not os.path.isabs(k) and want.endswith(os.sep + k)
+                or os.path.isabs(k) and not os.path.isabs(want) and k.endswith(os.sep + want)
+            )
+        self._found[want] = hit
+        return hit
 
 
 def make_resolver(plugin: LanguagePlugin) -> Callable[[list, list, list], None]:

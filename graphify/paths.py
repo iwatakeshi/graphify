@@ -372,6 +372,10 @@ _TEST_FILENAME_PATTERNS = (
 )
 
 
+# fork:perf - memoized: the ambiguous-call tie-breaker classifies the same
+# candidate files on every call site (thousands of same-named definitions in a
+# large corpus), and this is a pure function of the path string.
+@functools.lru_cache(maxsize=131072)
 def _is_test_path(path: str) -> bool:
     """Classify a source path as a test path (case-insensitive, segment-aware).
 
@@ -509,7 +513,10 @@ def disambiguate_ambiguous_candidates(
 
     call_is_test = _is_test_path(call_site_file)
     test_cands = [c for c in candidates if _is_test_path(candidate_files.get(c, ""))]
-    nontest_cands = [c for c in candidates if c not in set(test_cands)]
+    # fork:perf - build the set once; `c not in set(test_cands)` rebuilt it for
+    # every candidate, O(n^2) per call for a name shared by thousands of files.
+    test_set = set(test_cands)
+    nontest_cands = [c for c in candidates if c not in test_set]
 
     if call_is_test:
         # Prefer a test-local definition (same file) first.

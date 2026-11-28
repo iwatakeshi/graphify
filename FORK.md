@@ -23,6 +23,15 @@ so merges from upstream stay mechanical.
 | `pyproject.toml` | `graphify.plugins` added to `[tool.setuptools] packages` (without it a non-editable install has no plugin system) |
 | `tests/conftest.py` | sets `GRAPHIFY_NO_PLUGINS=1` so the suite ignores your personal plugins |
 
+Performance fixes in upstream code (marked `fork:perf`; drop them if upstream
+fixes the same thing — the graph output is byte-identical either way):
+
+| file | change |
+|---|---|
+| `graphify/extract.py` | `_rewire_unique_stub_nodes`: Rust module-path lookups memoize `_source_path` and index nodes by resolved path instead of scanning and `Path.resolve()`-ing every node per `use` edge (was O(use edges x nodes) filesystem calls) |
+| `graphify/paths.py` | `_is_test_path` memoized; `disambiguate_ambiguous_candidates` builds its test-candidate set once instead of per candidate (was O(n^2) per call) |
+| `graphify/markdown_resolution.py` | `resolve_markdown_mentions` caches each candidate's qualifier evidence for the pass |
+
 The three hook lines must stay the **last** top-level statement of their
 module: the registry patches tables defined above them. If an upstream merge
 appends code after a hook, move the hook back to the end.
