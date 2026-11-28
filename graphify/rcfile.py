@@ -106,6 +106,11 @@ def parse_language_value(value: str) -> str:
     try:
         return LANGUAGE_ALIASES[v.lower()]
     except KeyError:
+        # fork:plugins - a language plugin's name (``language.inc=mylang``).
+        from graphify.plugins import alias_extension
+        plugin_ext = alias_extension(v)
+        if plugin_ext is not None:
+            return plugin_ext
         known = ", ".join(sorted(LANGUAGE_ALIASES))
         raise ValueError(
             f"unknown language {value!r} (use one of: {known}; "
@@ -280,7 +285,12 @@ def cache_salt(path: Path | str) -> str | None:
     Pascal must not be served once the project declares it PHP.
     """
     active = _active()
-    if not active:
-        return None
-    target = active.get(Path(path).suffix.lower())
-    return f"language={target}" if target else None
+    target = active.get(Path(path).suffix.lower()) if active else None
+    salt = f"language={target}" if target else None
+    # fork:plugins - a plugin-owned file's cache entry is keyed by the plugin's
+    # fingerprint (version, queries, grammar), so editing any of them re-extracts.
+    from graphify.plugins import cache_salt_for
+    plugin_salt = cache_salt_for(path)
+    if plugin_salt:
+        return f"{salt};{plugin_salt}" if salt else plugin_salt
+    return salt

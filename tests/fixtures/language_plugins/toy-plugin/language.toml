@@ -1,0 +1,10 @@
+# Extensions and the tags query default to the grammar's tree-sitter.json
+# file-types and queries/tags.scm.
+name = "toy"
+version = "1"
+
+[grammar]
+source = "../tree-sitter-toy"
+
+[imports]
+search = ["lib"]

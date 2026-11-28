@@ -1,0 +1,6 @@
+{
+  "grammars": [
+    {"name": "toy", "scope": "source.toy", "file-types": ["toy"]}
+  ],
+  "metadata": {"version": "0.1.0"}
+}

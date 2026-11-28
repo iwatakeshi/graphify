@@ -1,6 +1,13 @@
 from __future__ import annotations
 
+import os
 import tempfile
+
+# fork:plugins - keep the suite independent of the developer's own language
+# plugins (~/.config/graphify/languages, GRAPHIFY_LANGUAGE_PLUGINS). Plugin
+# tests register theirs explicitly. Set before any graphify module is imported.
+os.environ["GRAPHIFY_NO_PLUGINS"] = "1"
+os.environ.pop("GRAPHIFY_LANGUAGE_PLUGINS", None)
 from pathlib import Path
 from typing import Any
 

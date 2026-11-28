@@ -3399,3 +3399,9 @@ def detect_incremental(
         for f in files
     )
     return full
+
+
+# fork:plugins - project registered language plugins into this module's tables.
+# Keep this the last top-level statement; see graphify/plugins/registry.py.
+from graphify.plugins import project_into as _fork_plugins_project_into  # noqa: E402
+_fork_plugins_project_into("graphify.detect")
