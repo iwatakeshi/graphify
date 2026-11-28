@@ -23,6 +23,7 @@ import importlib.util
 import os
 import sys
 import threading
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -163,13 +164,18 @@ class LazyCallable:
                     mod_name = f"graphify_language_plugin_{self.plugin_name.replace('-', '_')}_{file_path.stem}"
                     module = sys.modules.get(mod_name)
                     if module is None:
-                        spec = importlib.util.spec_from_file_location(mod_name, file_path)
-                        if spec is None or spec.loader is None:
-                            raise ImportError(f"cannot load {file_path}")
-                        module = importlib.util.module_from_spec(spec)
+                        # Compiled straight from source, never from __pycache__:
+                        # the bytecode cache trusts mtime (1s) + size, so a quick
+                        # same-size edit to a plugin would be silently ignored.
+                        try:
+                            code = compile(file_path.read_bytes(), str(file_path), "exec")
+                        except OSError as exc:
+                            raise ImportError(f"cannot load {file_path}: {exc}") from exc
+                        module = types.ModuleType(mod_name)
+                        module.__file__ = str(file_path)
                         sys.modules[mod_name] = module
                         try:
-                            spec.loader.exec_module(module)
+                            exec(code, module.__dict__)
                         except BaseException:
                             sys.modules.pop(mod_name, None)
                             raise

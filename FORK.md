@@ -6,8 +6,9 @@ so merges from upstream stay mechanical.
 
 ## Fork-only files
 
-- `graphify/plugins/` — registry, discovery, grammar loading, tags-query
-  extractor, `api` for plugin authors, `python -m graphify.plugins`.
+- `graphify/plugins/` — registry, discovery, project plugins and trust,
+  grammar loading, tags-query extractor and its cross-file resolver, `api` for
+  plugin authors, `python -m graphify.plugins`.
 - `tests/test_language_plugins.py`, `tests/fixtures/language_plugins/`.
 - `docs/language-plugins.md`, `FORK.md`.
 
@@ -18,7 +19,7 @@ so merges from upstream stay mechanical.
 | `graphify/detect.py` | last statement: `_fork_plugins_project_into("graphify.detect")` |
 | `graphify/extract.py` | last statement before `if __name__ == "__main__":`: `_fork_plugins_project_into("graphify.extract")` |
 | `graphify/build.py` | last statement: `_fork_plugins_project_into("graphify.build")` |
-| `graphify/rcfile.py` | `parse_language_value` falls back to plugin names; `cache_salt` appends the plugin fingerprint |
+| `graphify/rcfile.py` | `parse_language_value` falls back to plugin names; `cache_salt` appends the plugin fingerprint; `activate_language_overrides` loads the scan root's trusted project plugins first |
 | `tests/conftest.py` | sets `GRAPHIFY_NO_PLUGINS=1` so the suite ignores your personal plugins |
 
 The three hook lines must stay the **last** top-level statement of their
@@ -54,9 +55,8 @@ uv run pytest -q tests/test_language_plugins.py
 uv run pytest -q -n auto
 ```
 
-## Roadmap
-
-1. Plugin layer for new languages (done).
-2. Move built-in languages onto the registry one at a time, each becoming a
-   `LanguagePlugin` whose tables are derived instead of hard-coded.
-3. Delete the projection layer once nothing reads the hard-coded tables.
+The tags-query resolver reads per-file import facts under the
+`plugin_facts` key (they ride the AST cache like `swift_extensions`) and relies
+on `extract()` running `run_language_resolvers` after `_rewire_unique_stub_nodes`
+and the shared call pass. If upstream reorders those, the cross-file tests in
+`tests/test_language_plugins.py` fail.

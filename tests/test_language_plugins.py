@@ -3,6 +3,7 @@ grammar loading, the tags-query extractor, and the upstream hook points."""
 from __future__ import annotations
 
 import ast
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -428,3 +429,249 @@ def test_package_rooted_import_walks_up_to_the_scan_root(tmp_path):
                for e in result["edges"] if e["relation"] == "imports_from"
                and e["source"] in nodes and e["target"] in nodes}
     assert imports == {("main.toy", "util.toy")}
+
+
+# ── imports bind names; declared types type receivers (cross-file) ─────────
+
+_BINDING_QUERIES = """
+(class_definition !superclasses name: (identifier) @name) @definition.class
+(class_definition superclasses: (argument_list (identifier) @name)) @definition.impl
+(function_definition name: (identifier) @name) @definition.function
+
+(import_from_statement
+  module_name: (dotted_name) @name
+  name: (dotted_name) @import.name) @reference.import
+(import_from_statement
+  module_name: (dotted_name) @name
+  name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @import.alias)) @reference.import
+(import_statement name: (dotted_name) @name) @reference.import
+
+(typed_parameter (identifier) @binding.name type: (type (identifier) @binding.type))
+(assignment left: (identifier) @binding.name type: (type (identifier) @binding.type))
+(typed_parameter type: (type (identifier) @name)) @reference.type
+
+(call function: (identifier) @name) @reference.call
+(call function: (attribute object: (_) @receiver attribute: (identifier) @name)) @reference.call
+"""
+
+
+def _binding_plugin() -> LanguagePlugin:
+    return LanguagePlugin(
+        name="pyz", extensions=(".pyz",),
+        grammar=GrammarSpec(name="python", module="tree_sitter_python"),
+        queries=_BINDING_QUERIES,
+        imports=ImportRules(separator="."),
+    )
+
+
+def _binding_project(root: Path) -> None:
+    (root / "b.pyz").write_text(
+        "class Engine:\n    def start(self):\n        pass\n    def stop(self):\n        pass\n\n"
+        "def helper():\n    pass\n\ndef other():\n    pass\n\ndef third():\n    pass\n", encoding="utf-8")
+    # Same names again, so a by-name guess is ambiguous and only imports decide.
+    (root / "c.pyz").write_text(
+        "class Engine:\n    def start(self):\n        pass\n    def stop(self):\n        pass\n\n"
+        "def helper():\n    pass\n\ndef other():\n    pass\n\ndef third():\n    pass\n", encoding="utf-8")
+    (root / "a.pyz").write_text(
+        "from b import helper\n"
+        "from b import other as o\n"
+        "from b import Engine\n"
+        "import b\n\n"
+        "class Car:\n"
+        "    motor: Engine\n"
+        "    def go(self):\n"
+        "        self.motor.start()\n\n"
+        "class Turbo(Engine):\n"
+        "    def boost(self):\n"
+        "        pass\n\n"
+        "def run(e: Engine):\n"
+        "    helper()\n"
+        "    o()\n"
+        "    e.start()\n"
+        "    Engine.stop()\n"
+        "    b.third()\n", encoding="utf-8")
+
+
+def _labelled_edges(result: dict, relation: str) -> set[tuple[str, str, str, str]]:
+    nodes = {n["id"]: n for n in result["nodes"]}
+    return {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"],
+         Path(nodes[e["target"]].get("source_file") or "?").name, e.get("context", ""))
+        for e in result["edges"]
+        if e["relation"] == relation and e["source"] in nodes and e["target"] in nodes
+    }
+
+
+def test_imports_and_declared_types_resolve_across_files(tmp_path):
+    register_language(_binding_plugin())
+    _binding_project(tmp_path)
+    result = extract_mod.extract(sorted(tmp_path.glob("*.pyz")), root=tmp_path)
+    calls = _labelled_edges(result, "calls")
+    assert {
+        ("run()", "other()", "b.pyz", "import"),          # through the alias `o`
+        ("run()", ".start()", "b.pyz", "typed_receiver"),  # e: Engine
+        ("run()", ".stop()", "b.pyz", "static_call"),      # Engine.stop()
+        ("run()", "third()", "b.pyz", "module_call"),      # b.third()
+        (".go()", ".start()", "b.pyz", "typed_receiver"),  # self.motor: Engine
+    } <= calls
+    # helper() is bound by graphify's own import-aware call pass already.
+    assert ("run()", "helper()", "b.pyz") in {c[:3] for c in calls}
+    assert not any(target_file == "c.pyz" for _, _, target_file, _ in calls)
+
+
+def test_imported_names_retarget_stubs(tmp_path):
+    register_language(_binding_plugin())
+    _binding_project(tmp_path)
+    result = extract_mod.extract(sorted(tmp_path.glob("*.pyz")), root=tmp_path)
+    assert ("run()", "Engine", "b.pyz", "") in _labelled_edges(result, "references")
+    # `class Turbo(Engine)` reopens the imported Engine: its method joins b's.
+    owners = [
+        n for n in result["nodes"]
+        if n["label"] == "Engine" and any(
+            e["relation"] == "method" and e["source"] == n["id"]
+            and next(m for m in result["nodes"] if m["id"] == e["target"])["label"] == ".boost()"
+            for e in result["edges"])
+    ]
+    assert [Path(o["source_file"]).name for o in owners] == ["b.pyz"]
+    assert not any(n["label"] == "Engine" and not n.get("source_file") for n in result["nodes"])
+
+
+def test_without_imports_ambiguous_names_stay_unlinked(tmp_path):
+    register_language(_binding_plugin())
+    _binding_project(tmp_path)
+    (tmp_path / "a.pyz").write_text(
+        "def run(e: Engine):\n    helper()\n    e.start()\n    Engine.start()\n",
+        encoding="utf-8")
+    result = extract_mod.extract(sorted(tmp_path.glob("*.pyz")), root=tmp_path)
+    assert not {c for c in _labelled_edges(result, "calls") if c[0] == "run()"}
+
+
+def test_external_import_blocks_a_same_named_corpus_match(tmp_path):
+    register_language(_binding_plugin())
+    (tmp_path / "b.pyz").write_text("class Engine:\n    def start(self):\n        pass\n",
+                                    encoding="utf-8")
+    (tmp_path / "a.pyz").write_text(
+        "from vendor import Engine\n\ndef run(e: Engine):\n    e.start()\n", encoding="utf-8")
+    result = extract_mod.extract(sorted(tmp_path.glob("*.pyz")), root=tmp_path)
+    assert not {c for c in _labelled_edges(result, "calls") if c[0] == "run()"}
+
+
+def test_import_facts_survive_the_cache(tmp_path):
+    register_language(_binding_plugin())
+    _binding_project(tmp_path)
+    files = sorted(tmp_path.glob("*.pyz"))
+    first = _labelled_edges(extract_mod.extract(files, root=tmp_path), "calls")
+    second = _labelled_edges(extract_mod.extract(files, root=tmp_path), "calls")
+    assert first == second and ("run()", "other()", "b.pyz", "import") in second
+
+
+# ── per-project plugins (.graphify/languages) and trust ─────────────────────
+
+from graphify.plugins import project as project_mod  # noqa: E402
+
+
+def _project_plugin(root: Path, name="proj", exts='["pj"]', tag="v1") -> Path:
+    d = root / ".graphify" / "languages" / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "language.toml").write_text(
+        f'name = "{name}"\nextensions = {exts}\n[python]\nextractor = "plugin.py:extract"\n',
+        encoding="utf-8")
+    (d / "plugin.py").write_text(
+        "def extract(path):\n"
+        f"    return {{'nodes': [{{'id': 'n_' + path.stem, 'label': '{tag}', 'file_type': 'code',\n"
+        "             'source_file': str(path), 'source_location': 'L1'}], 'edges': []}\n",
+        encoding="utf-8")
+    return d
+
+
+@pytest.fixture
+def plugin_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("GRAPHIFY_NO_PLUGINS", raising=False)
+    monkeypatch.delenv("GRAPHIFY_LANGUAGE_PLUGINS", raising=False)
+    monkeypatch.delenv(project_mod.TRUST_ENV, raising=False)
+    monkeypatch.delenv(project_mod.ROOT_ENV, raising=False)
+    monkeypatch.setenv("GRAPHIFY_CONFIG_HOME", str(tmp_path / "config"))
+    registry._reset_for_tests()
+    return tmp_path
+
+
+def test_untrusted_project_plugins_are_not_loaded(plugin_env, capsys):
+    proj = plugin_env / "repo"
+    _project_plugin(proj)
+    rcfile_mod.activate_language_overrides(proj)
+    assert extract_mod._get_extractor(proj / "a.pj") is None
+    assert "not trusted" in capsys.readouterr().err
+    rcfile_mod.activate_language_overrides(proj)
+    assert "not trusted" not in capsys.readouterr().err   # noted once per root
+
+
+def test_trusted_project_plugin_follows_the_scan_root(plugin_env):
+    proj, other = plugin_env / "repo", plugin_env / "elsewhere"
+    _project_plugin(proj)
+    other.mkdir()
+    project_mod.trust(plugin_env)              # a parent directory trusts what is below it
+    (proj / ".graphifyrc").write_text("language.inc=proj\n", encoding="utf-8")
+    assert rcfile_mod.activate_language_overrides(proj) == {".inc": ".pj"}
+    assert extract_mod._get_extractor(proj / "a.pj") is not None
+    assert extract_mod._get_extractor(proj / "a.inc") is extract_mod._DISPATCH[".pj"]
+    assert os.environ[project_mod.ROOT_ENV] == str(proj.resolve())
+    (proj / "a.pj").write_text("x", encoding="utf-8")
+    result = extract_mod.extract([proj / "a.pj"], root=proj)
+    assert any(n["label"] == "v1" for n in result["nodes"])
+
+    rcfile_mod.activate_language_overrides(other)
+    assert extract_mod._get_extractor(other / "a.pj") is None
+    assert project_mod.ROOT_ENV not in os.environ
+
+
+def test_project_plugin_wins_over_a_user_plugin_then_restores_it(plugin_env):
+    user = register_language(_dummy(name="userpj", exts=(".pj",)))
+    proj = plugin_env / "repo"
+    _project_plugin(proj)
+    project_mod.trust(proj)
+    project_mod.activate_project(proj)
+    assert plugin_for_path("a.pj").name == "proj"
+    project_mod.activate_project(plugin_env)    # a project without plugins
+    assert plugin_for_path("a.pj") is user
+
+
+def test_editing_a_project_plugin_reloads_it(plugin_env):
+    proj = plugin_env / "repo"
+    _project_plugin(proj)
+    project_mod.trust(proj)
+    (proj / "a.pj").write_text("x", encoding="utf-8")
+    project_mod.activate_project(proj)
+    assert extract_mod._get_extractor(proj / "a.pj")(proj / "a.pj")["nodes"][0]["label"] == "v1"
+    salt = rcfile_mod.cache_salt(proj / "a.pj")
+    import time
+    time.sleep(0.01)
+    _project_plugin(proj, tag="v2")
+    project_mod.activate_project(proj)
+    assert extract_mod._get_extractor(proj / "a.pj")(proj / "a.pj")["nodes"][0]["label"] == "v2"
+    assert rcfile_mod.cache_salt(proj / "a.pj") != salt
+
+
+def test_trust_env_and_untrust(plugin_env, monkeypatch):
+    proj = plugin_env / "repo"
+    _project_plugin(proj)
+    assert not project_mod.is_trusted(proj)
+    monkeypatch.setenv(project_mod.TRUST_ENV, "1")
+    assert project_mod.is_trusted(proj)
+    monkeypatch.delenv(project_mod.TRUST_ENV)
+    project_mod.trust(proj)
+    assert project_mod.is_trusted(proj / "sub")
+    assert project_mod.untrust(proj) and not project_mod.is_trusted(proj)
+    assert "# Projects" in project_mod.trust_file().read_text(encoding="utf-8")
+
+
+def test_spawned_worker_loads_the_parents_project(plugin_env, monkeypatch):
+    proj = plugin_env / "repo"
+    _project_plugin(proj)
+    project_mod.trust(proj)
+    project_mod.activate_project(proj)
+    root_env = os.environ[project_mod.ROOT_ENV]
+    # What a fresh worker sees: no plugins registered, the parent's env.
+    registry._reset_for_tests()
+    monkeypatch.setenv(project_mod.ROOT_ENV, root_env)
+    registry.ensure_discovered()
+    assert plugin_for_path("a.pj").name == "proj"

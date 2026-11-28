@@ -21,21 +21,38 @@ Definitions — ``@definition.<kind>`` on the defining node:
 
 References — ``@reference.<kind>`` on the referring node:
     ``call``            ``@name`` is the callee; an optional ``@receiver``
-                        marks a member call (``obj.f()``). ``self``/``this``
-                        receivers and types defined in the same file resolve
-                        locally; other member calls are left unresolved
+                        marks a member call (``obj.f()``). See "Receivers"
     ``import``          ``@name`` is the module path or file string, looked up
                         from the file's directory, each ancestor up to the
-                        scan root, then ``[imports] search`` directories
+                        scan root, then ``[imports] search`` directories.
+                        Optional ``@import.name`` captures the names the
+                        import brings in (``from m import a, b``), and
+                        ``@import.alias`` a local rename (one per
+                        ``@import.name``, or one for the whole module)
     ``inherits``        the enclosing container inherits ``@name``
     ``implementation``  the enclosing container implements ``@name``
     ``type``            the enclosing definition references type ``@name``
+
+Bindings — ``@binding.name`` + ``@binding.type`` in one pattern declare that
+a name has a type: a parameter or typed local binds in its enclosing callable,
+a field binds in its enclosing container (and is reached as ``self.x`` /
+``this.x``), a top-level binding applies to the whole file. No ``@name``.
+
+Receivers — a member call ``r.m()`` resolves, in order, through:
+    ``self``/``this``      the enclosing container's method ``m``
+    a bound name / field   its declared type's method ``m``
+    a type name            that type's method ``m`` (``Money.usd()``)
+    an imported module     the module file's top-level function ``m``
+Same-file targets link here; the rest are left for the cross-file pass in
+:mod:`graphify.plugins.query_resolver`, which also binds calls, type
+references and ``impl`` blocks through ``@import.name``.
 
 Other captures (``@doc``, ``@local.*`` ...) are ignored.
 """
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +76,10 @@ CONTAINER_KINDS = frozenset({
     "protocol", "namespace", "object", "record", "mixin", "extension", "impl",
 })
 _SELF_RECEIVERS = frozenset({"self", "this", "Self"})
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# Key under which a file's import facts travel to the cross-file resolver.
+FACTS_KEY = "plugin_facts"
 
 _QUERIES: dict[tuple[str, str], Any] = {}
 _QUERY_LOCK = threading.Lock()
@@ -107,6 +128,14 @@ def _strip_quotes(text: str) -> str:
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'`":
         return text[1:-1]
     return text
+
+
+def _type_name(text: str) -> str | None:
+    """The bare type name in a type annotation: ``List[T]`` -> ``List``,
+    ``&mut a::Foo<T>`` -> ``Foo``, ``var Formatter`` -> ``Formatter``."""
+    head = re.split(r"[\[<({]", text, maxsplit=1)[0]
+    idents = _IDENT.findall(head)
+    return idents[-1] if idents else None
 
 
 def _innermost(defs: list[_Def], node: Any, *, want=None) -> _Def | None:
@@ -169,10 +198,17 @@ def extract_with_queries(plugin: LanguagePlugin, path: Path) -> dict:
     out = ExtractionBuilder(path, plugin.name)
     defs: list[_Def] = []
     calls: list[tuple[Any, str, str | None]] = []
-    imports: list[tuple[Any, str]] = []
+    imports: list[tuple[Any, str, list[str], list[str]]] = []
     relations: list[tuple[Any, str, str]] = []  # (node, relation, name)
+    bindings: list[tuple[Any, str, str]] = []   # (name node, name, type name)
 
     for _pattern, caps in QueryCursor(query).matches(tree.root_node):
+        if caps.get("binding.name") and caps.get("binding.type"):
+            bnode = caps["binding.name"][0]
+            bname = node_text(bnode, source).strip()
+            btype = _type_name(node_text(caps["binding.type"][0], source))
+            if bname and btype:
+                bindings.append((bnode, bname, btype))
         name_nodes = caps.get("name") or []
         if not name_nodes:
             continue
@@ -186,7 +222,11 @@ def extract_with_queries(plugin: LanguagePlugin, path: Path) -> dict:
                 receiver = caps.get("receiver")
                 calls.append((nodes[0], name, node_text(receiver[0], source) if receiver else None))
             elif cap == "reference.import":
-                imports.append((nodes[0], _strip_quotes(name)))
+                imports.append((
+                    nodes[0], _strip_quotes(name),
+                    [node_text(n, source).strip() for n in caps.get("import.name", [])],
+                    [node_text(n, source).strip() for n in caps.get("import.alias", [])],
+                ))
             elif cap == "reference.inherits":
                 relations.append((nodes[0], "inherits", name))
             elif cap == "reference.implementation":
@@ -237,45 +277,99 @@ def extract_with_queries(plugin: LanguagePlugin, path: Path) -> dict:
         if d.is_callable and d.nid:
             by_label.setdefault(d.label, []).append(d)
     callables = [d for d in defs if d.is_callable]
+    callable_ids = {d.nid for d in callables}
+
+    # Declared types: (scope def or None for file scope, name) -> type name.
+    # A callable scope binds bare names; a container scope binds fields.
+    declared: dict[tuple[int | None, str], str] = {}
+    for bnode, bname, btype in bindings:
+        scope = _innermost(defs, bnode, want=lambda d: d.is_callable or d.is_container)
+        declared.setdefault((id(scope) if scope else None, bname), btype)
+
+    def declared_type(receiver: str, call_node: Any, caller: _Def) -> str | None:
+        if receiver.startswith(("self.", "this.")) and _IDENT.fullmatch(receiver[5:]):
+            owner = _innermost(containers, caller.node)
+            return declared.get((id(owner), receiver[5:])) if owner else None
+        if not _IDENT.fullmatch(receiver):
+            return None
+        scopes = sorted(
+            (d for d in callables if d.start <= call_node.start_byte and call_node.end_byte <= d.end),
+            key=lambda d: d.end - d.start,
+        )
+        for scope in scopes:
+            if (id(scope), receiver) in declared:
+                return declared[(id(scope), receiver)]
+        return declared.get((None, receiver))
+
+    def local_method(type_name: str, callee: str) -> str | None:
+        owners = {c.nid for c in containers if c.name == type_name and c.nid}
+        hits = {make_id(o, callee) for o in owners} & callable_ids
+        return hits.pop() if len(hits) == 1 else None
+
     for node, callee, receiver in calls:
         caller = _innermost(callables, node)
         if caller is None:
             continue  # module-level calls have no caller node, as in the built-ins
         line = line_of(node)
         member = receiver is not None
+        receiver = receiver.strip() if receiver else None
+        receiver_type = receiver_name = None
         if member and receiver in _SELF_RECEIVERS:
             owner = _innermost(containers, caller.node)
             target = make_id(owner.nid, callee) if owner else None
             if target and out.has_node(target):
                 out.add_edge(caller.nid, target, "calls", line)
                 continue
-        if member and receiver in local_types:
-            # `Type.method()` on a type this file defines.
-            owners = [c for c in containers if c.name == receiver and c.nid]
-            target_ids = {make_id(o.nid, callee) for o in owners} & {
-                d.nid for d in callables}
-            if len(target_ids) == 1:
-                out.add_edge(caller.nid, target_ids.pop(), "calls", line)
+        elif member:
+            receiver_type = declared_type(receiver, node, caller)
+            if receiver_type is not None:
+                target = local_method(receiver_type, callee) if receiver_type in local_types else None
+                if target:
+                    out.add_edge(caller.nid, target, "calls", line,
+                                 confidence="INFERRED", context="typed_receiver")
+                else:
+                    out.add_raw_call(caller.nid, callee, line, member=True,
+                                     receiver_type=receiver_type)
                 continue
+            if receiver in local_types:
+                # `Type.method()` on a type this file defines.
+                target = local_method(receiver, callee)
+                if target:
+                    out.add_edge(caller.nid, target, "calls", line)
+                    continue
+            if _IDENT.fullmatch(receiver):
+                receiver_name = receiver  # a type or module named elsewhere?
         candidates = by_label.get(f".{callee}()" if member else f"{callee}()", [])
         targets = {c.nid for c in candidates}
         if len(targets) == 1 and caller.nid not in targets:
             out.add_edge(caller.nid, targets.pop(), "calls", line)
         elif caller.nid not in targets:
-            out.add_raw_call(caller.nid, callee, line, member=member)
+            out.add_raw_call(caller.nid, callee, line, member=member,
+                             receiver_name=receiver_name)
 
-    for node, raw in imports:
+    facts: list[dict] = []
+    for node, raw, names, aliases in imports:
         line = line_of(node)
         target = _resolve_import(plugin, path, raw)
+        last = raw.replace(plugin.imports.separator or "/", "/").rstrip("/").split("/")[-1]
+        module = last.split(".")[0] if not plugin.imports.separator == "." else last
         if target is not None:
             out.add_edge(out.file_id, make_id(str(target)), "imports_from", line,
                          target_file=str(target))
-        else:
-            last = raw.replace(plugin.imports.separator or "/", "/").rstrip("/").split("/")[-1]
-            module = last.split(".")[0] if not plugin.imports.separator == "." else last
-            if module:
-                out.add_edge(out.file_id, out.add_stub(module, line, kind="module"),
-                             "imports", line)
+        elif module:
+            out.add_edge(out.file_id, out.add_stub(module, line, kind="module"),
+                         "imports", line)
+        # Relative to the importing file, so the fact survives cache relocation
+        # (the cache re-anchors source_file values, not custom keys).
+        rel = os.path.relpath(target, path.parent) if target is not None else None
+        if names:
+            paired = len(aliases) == len(names)
+            for i, imported in enumerate(names):
+                facts.append({"local": aliases[i] if paired else imported,
+                              "name": imported, "target": rel, "line": line})
+        elif module:
+            facts.append({"local": aliases[0] if aliases else module,
+                          "name": None, "target": rel, "line": line})
 
     for node, relation, name in relations:
         line = line_of(node)
@@ -287,4 +381,7 @@ def extract_with_queries(plugin: LanguagePlugin, path: Path) -> dict:
         out.add_edge(source_id, target, relation, line,
                      confidence="EXTRACTED" if len(local) == 1 else "INFERRED")
 
-    return out.result()
+    result = out.result()
+    if facts:
+        result[FACTS_KEY] = {"language": plugin.name, "imports": facts}
+    return result

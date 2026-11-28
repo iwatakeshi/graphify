@@ -178,11 +178,17 @@ def _project_extract(mod: Any, plugin: LanguagePlugin, undo: _Undo) -> None:
             _frozenset_add(undo, mod, "_CASE_INSENSITIVE_EXTS", ext)
     for sb in _owned_shebangs(plugin):
         _dict_put(undo, mod._SHEBANG_DISPATCH, sb, plugin.extract_file)
-    if plugin.resolvers and exts:
+    resolvers = list(plugin.resolvers)
+    if plugin.extractor is None and plugin.queries:
+        # Tags-query plugins get the generic cross-file pass (imports, typed
+        # receivers), ahead of any resolvers the plugin brings itself.
+        from graphify.plugins.query_resolver import make_resolver
+        resolvers.insert(0, make_resolver(plugin))
+    if resolvers and exts:
         from graphify import resolver_registry as rr
         # The resolver gate compares suffixes as written, so admit common casings.
         gate = frozenset({*exts, *(e.upper() for e in exts)})
-        for i, fn in enumerate(plugin.resolvers):
+        for i, fn in enumerate(resolvers):
             resolver = rr.LanguageResolver(f"plugin:{plugin.name}:{i}", gate, fn)
             rr.register(resolver)
             undo.ops.append(lambda r=resolver: rr._REGISTRY.remove(r) if r in rr._REGISTRY else None)
@@ -284,6 +290,9 @@ def ensure_discovered() -> None:
             else:
                 for r in _SKIPPED.get(plugin.name, []):
                     _warn(f"{plugin.name} ({plugin.origin}) not loaded: {r}")
+        # A spawned extraction worker: load the project the parent had active.
+        from graphify.plugins.project import activate_from_env
+        activate_from_env()
 
 
 def project_into(module_name: str) -> None:
@@ -382,6 +391,8 @@ def _reset_for_tests() -> None:
     """Retract every plugin and forget discovery (tests only)."""
     global _DISCOVERED
     with _LOCK:
+        from graphify.plugins import project
+        project._reset_for_tests()
         for name in list(_PLUGINS):
             unregister_language(name)
         _SKIPPED.clear()

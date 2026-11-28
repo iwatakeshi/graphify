@@ -50,8 +50,43 @@ First claim on an extension wins, in this order:
    `LanguagePlugin`, a list of them, a plugin directory path, or a callable
    returning any of these.
 
+A trusted project's own plugins (`<project>/.graphify/languages/*/`) load on
+top of these — see [Project plugins](#project-plugins).
+
 `GRAPHIFY_NO_PLUGINS=1` turns discovery off (the test suite does this).
 `graphify.plugins.register_language(plugin)` registers one from code.
+
+## Project plugins
+
+A plugin can live inside the project it serves:
+
+```
+my-project/.graphify/languages/mylang/language.toml
+```
+
+Because it runs code on every scan of that project (a Python extractor, a
+compiled grammar), it loads only when the project is trusted:
+
+```
+python -m graphify.plugins trust ~/src/my-project    # or a parent dir: trusts all below it
+python -m graphify.plugins untrust ~/src/my-project
+python -m graphify.plugins list --project ~/src/my-project
+```
+
+The list lives in `~/.config/graphify/trusted-projects` (one path per line).
+`GRAPHIFY_TRUST_PROJECT_PLUGINS=1` trusts every project. An untrusted project's
+plugins are skipped with a one-time note.
+
+Project plugins follow the scan root: scanning another project unloads them.
+They take precedence over a user-level plugin with the same name or extension
+(which comes back afterwards), load before `.graphifyrc` is read (so
+`language.inc=mylang` works), are re-read when any file in their directory
+changes (a running `watch` picks up edits), and reach parallel extraction
+workers through `GRAPHIFY_PROJECT_PLUGIN_ROOT`.
+
+When calling graphify as a library, activate the project the way the CLI does
+before collecting files: `graphify.rcfile.activate_language_overrides(root)`
+(or `graphify.detect.detect(root)`).
 
 ## Grammars
 
@@ -77,16 +112,49 @@ Standard tree-sitter `tags.scm` captures, each pattern naming its subject with
 | `@definition.class` / `struct` / `enum` / `trait` / `interface` / `module` / `type` / ... | a container node |
 | `@definition.impl` | reopens the type `@name` (`impl Foo`, `extension Foo`): its members attach to `Foo` — locally, or via a stub graphify rewires onto `Foo` in another file |
 | `@definition.<other>` (`field`, `variant`, `constant`, ...) | a member node with a `contains` edge |
-| `@reference.call` (+ optional `@receiver`) | a call; `self`/`this` and same-file types resolve locally, plain calls resolve across files by name within the language family |
+| `@reference.call` (+ optional `@receiver`) | a call — see [Calls](#calls) |
 | `@reference.import` | `imports_from` the resolved file (file dir → each parent up to the scan root → `[imports] search`), else `imports` a module stub |
+| `@import.name` (+ optional `@import.alias`), inside an import pattern | the names the import brings in (`from m import a as b`, `import m.{a}`); one alias per name, or one alias for the whole module |
+| `@binding.name` + `@binding.type` (no `@name`) | a declared type: parameters and typed locals bind in their callable, fields in their container, top-level bindings file-wide |
 | `@reference.inherits` / `@reference.implementation` | `inherits` / `implements` from the enclosing container |
 | `@reference.type` | `references` from the enclosing definition |
 
 Nesting comes from source ranges. Predicates such as `#match?`, `#not-match?`,
 `#eq?` work; unknown captures (`@doc`, `@local.*`) are ignored.
 
+### Calls
+
+| call | resolves to |
+|---|---|
+| `f()` | a unique `f()` in the same file; else the imported `f` (through `@import.name`, aliases included); else by name across the language family when unique (graphify's shared pass) |
+| `self.m()` / `this.m()` | the enclosing type's `.m()` |
+| `x.m()`, `x` declared `x: T` | `T`'s `.m()` |
+| `self.f.m()`, field `f: T` | `T`'s `.m()` |
+| `T.m()` | `T`'s `.m()` (a static/associated call) |
+| `mod.f()`, `mod` an imported module | `mod`'s top-level `f()` |
+
+`T` is looked up through the file's imports first; a name imported from
+outside the corpus never binds to a same-named corpus type. Without an import,
+`T` must be the only type of that name in the language family.
+`@import.name` also retargets stubs: a type reference, supertype or `impl`
+block naming an imported type attaches to that file's definition even when
+another file defines the same name.
+
+Receivers whose type is only known by inference (`let x = make()`, chained
+calls, generics, inherited methods) are not resolved.
+
 Unresolved names fail closed, as in the built-ins: an ambiguous type or call
 (two definitions with that name) is left unlinked rather than guessed.
+
+Example (Python's grammar):
+
+```scheme
+(import_from_statement
+  module_name: (dotted_name) @name
+  name: (dotted_name) @import.name) @reference.import
+(typed_parameter (identifier) @binding.name type: (type (identifier) @binding.type))
+(call function: (attribute object: (_) @receiver attribute: (identifier) @name)) @reference.call
+```
 
 ## `language.toml` reference
 

@@ -11,6 +11,9 @@ Sources, in priority order (the first plugin to claim an extension keeps it):
    An entry point may load a :class:`LanguagePlugin`, a list of them, a
    plugin directory path, or a zero-argument callable returning any of those.
 
+Project plugins (``<project>/.graphify/languages/``) are handled by
+:mod:`graphify.plugins.project`: they follow the scan root and need trust.
+
 ``GRAPHIFY_NO_PLUGINS=1`` disables discovery entirely.
 
 A plugin directory holds ``language.toml``::
@@ -65,13 +68,19 @@ def plugins_disabled() -> bool:
     return os.environ.get("GRAPHIFY_NO_PLUGINS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def user_plugin_dir() -> Path:
+def user_config_dir() -> Path:
+    """``$GRAPHIFY_CONFIG_HOME``, else ``$XDG_CONFIG_HOME/graphify``, else
+    ``~/.config/graphify``."""
     base = os.environ.get("GRAPHIFY_CONFIG_HOME")
     if base:
-        return Path(base).expanduser() / "languages"
+        return Path(base).expanduser()
     xdg = os.environ.get("XDG_CONFIG_HOME")
     root = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return root / "graphify" / "languages"
+    return root / "graphify"
+
+
+def user_plugin_dir() -> Path:
+    return user_config_dir() / "languages"
 
 
 def _resolve(base: Path, raw: str) -> Path:

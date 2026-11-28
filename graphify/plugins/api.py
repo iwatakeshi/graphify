@@ -146,7 +146,11 @@ class ExtractionBuilder:
         self.edges.append(edge)
         return True
 
-    def add_raw_call(self, caller: str, callee: str, line: int, *, member: bool = False) -> None:
+    def add_raw_call(self, caller: str, callee: str, line: int, *, member: bool = False,
+                     **extra: Any) -> None:
+        """An unresolved call. ``extra`` keys travel with it to cross-file
+        resolvers (the tags-query resolver reads ``receiver_type`` and
+        ``receiver_name``)."""
         self.raw_calls.append({
             "caller_nid": caller,
             "callee": callee,
@@ -154,6 +158,7 @@ class ExtractionBuilder:
             "source_file": self.source_file,
             "source_location": f"L{line}",
             "language": self.language,
+            **{k: v for k, v in extra.items() if v is not None},
         })
 
     def add_stub(self, name: str, line: int, *, kind: str = "reference") -> str:

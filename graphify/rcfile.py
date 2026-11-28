@@ -251,6 +251,13 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
     user must hear about it, or their ``.inc`` silently stays Pascal.
     Returns the mapping now active.
     """
+    # fork:plugins - load the project's trusted .graphify/languages plugins
+    # first, so .graphifyrc can map extensions onto them.
+    try:
+        from graphify.plugins import activate_project
+        activate_project(root)
+    except Exception as exc:  # a broken project plugin must not stop the scan
+        print(f"[graphify] warning: project language plugins not loaded: {exc}", file=sys.stderr)
     try:
         cfg = load_graphifyrc(Path(root))
     except (ValueError, OSError) as exc:
