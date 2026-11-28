@@ -31,6 +31,7 @@ typos from silently disabling classification.
 """
 from __future__ import annotations
 
+import functools
 import sys
 import threading
 from pathlib import Path
@@ -270,6 +271,11 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
     return get_language_overrides()
 
 
+@functools.lru_cache(maxsize=65536)
+def _str_path_suffix(path: str) -> str:
+    return Path(path).suffix
+
+
 def effective_suffix(path: Path | str) -> str:
     """The suffix graphify should treat ``path`` as having.
 
@@ -277,7 +283,9 @@ def effective_suffix(path: Path | str) -> str:
     the real suffix untouched (case preserved, so callers that distinguish
     ``.F90`` from ``.f90`` keep doing so).
     """
-    suffix = Path(path).suffix
+    # fork:perf - avoid allocating a Path on every call (called millions of times
+    # across nodes/edges/candidates for the same few thousand corpus paths).
+    suffix = path.suffix if isinstance(path, Path) else _str_path_suffix(path)
     active = _active()
     if not active:
         return suffix

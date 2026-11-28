@@ -112,7 +112,14 @@ def _posix(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def _match_cited_file(cited: str, doc_file: str, source_files: set[str]) -> str | None:
+def _match_cited_file(
+    cited: str,
+    doc_file: str,
+    source_files: set[str],
+    *,
+    by_basename: dict[str, list[str]] | None = None,
+    suffix_cache: dict[str, str | None] | None = None,
+) -> str | None:
     """The scanned source file a ``path::Name`` mention names, or None.
 
     Tries the path relative to the citing document first (``../src/mod.py``
@@ -131,21 +138,41 @@ def _match_cited_file(cited: str, doc_file: str, source_files: set[str]) -> str 
         return None
     if cited_posix in source_files:
         return cited_posix
-    return _cited_file_suffix(cited_posix, source_files)
+    return _cited_file_suffix(
+        cited_posix, source_files, by_basename=by_basename, suffix_cache=suffix_cache
+    )
 
 
-def _cited_file_suffix(cited_posix: str, source_files: set[str]) -> str | None:
+def _cited_file_suffix(
+    cited_posix: str,
+    source_files: set[str],
+    *,
+    by_basename: dict[str, list[str]] | None = None,
+    suffix_cache: dict[str, str | None] | None = None,
+) -> str | None:
     """The scanned file a normalized cite names by unique segment-aligned suffix."""
+    if suffix_cache is not None and cited_posix in suffix_cache:
+        return suffix_cache[cited_posix]
     stripped = _RELATIVE_PREFIX_RE.sub("", cited_posix)
-    matches = [sf for sf in source_files
-               if sf == stripped or sf.endswith("/" + stripped)]
-    return matches[0] if len(matches) == 1 else None
+    pool = (
+        by_basename.get(os.path.basename(stripped), ())
+        if by_basename is not None
+        else source_files
+    )
+    suffix = "/" + stripped
+    matches = [sf for sf in pool if sf == stripped or sf.endswith(suffix)]
+    res = matches[0] if len(matches) == 1 else None
+    if suffix_cache is not None:
+        suffix_cache[cited_posix] = res
+    return res
 
 
 def _match_cited_file_any_form(cited: str, doc_file: str,
                                source_files: set[str], *,
                                form_mismatch: bool,
-                               scan_root: "Path | str | None" = None) -> str | None:
+                               scan_root: "Path | str | None" = None,
+                               by_basename: dict[str, list[str]] | None = None,
+                               suffix_cache: dict[str, str | None] | None = None) -> str | None:
     """Resolve a cited file even when a partial rebuild mixes path forms.
 
     Preserved nodes carry project-relative ``source_file`` values while a
@@ -158,7 +185,10 @@ def _match_cited_file_any_form(cited: str, doc_file: str,
     corpus files, so a unique corpus path that is a suffix of the joined path
     is the file the document's own directory tree names.
     """
-    matched = _match_cited_file(cited, doc_file, source_files)
+    matched = _match_cited_file(
+        cited, doc_file, source_files,
+        by_basename=by_basename, suffix_cache=suffix_cache,
+    )
     if matched is not None or not form_mismatch:
         return matched
     root = _posix(str(scan_root)) if scan_root is not None else None
@@ -297,6 +327,11 @@ def resolve_markdown_mentions(
         if source_file:
             by_file.setdefault(source_file, {}).setdefault(label, []).append(n["id"])
     source_files = set(by_file)
+    # fork:perf - suffix lookups by basename, cached, instead of scanning every file.
+    source_files_by_base: dict[str, list[str]] = {}
+    for sf in source_files:
+        source_files_by_base.setdefault(os.path.basename(sf), []).append(sf)
+    source_suffix_cache: dict[str, str | None] = {}
 
     parents: dict[str, set[str]] = {}
     for e in all_edges:
@@ -313,6 +348,7 @@ def resolve_markdown_mentions(
     # containment index, which is fixed for this pass; a bare name shared by
     # thousands of definitions used to recompute it for every mention.
     evidence_cache: dict[str, set[str]] = {}
+    qualified_target_cache: dict[tuple[str, tuple[str, ...], bool], str | None] = {}
 
     def _evidence_of(node_id: str) -> set[str]:
         evidence = evidence_cache.get(node_id)
@@ -340,7 +376,8 @@ def resolve_markdown_mentions(
         cited = rc.get("path")
         if cited:
             source_file = _match_cited_file(
-                str(cited), _posix(str(rc.get("source_file", ""))), source_files
+                str(cited), _posix(str(rc.get("source_file", ""))), source_files,
+                by_basename=source_files_by_base, suffix_cache=source_suffix_cache,
             )
             if source_file is None:
                 return None, "EXTRACTED", 1.0
@@ -352,9 +389,16 @@ def resolve_markdown_mentions(
         # language builtin.
         if len(names) == 1 and callee in _LANGUAGE_BUILTIN_GLOBALS:
             return None, "INFERRED", 0.95
-        qualifiers = set(names[:-1])
-        ns_chain = bool(rc.get("ns_qualified"))
         by_name = by_label.get(callee, [])
+        if len(names) == 1:
+            # Bare mention: empty qualifiers is a subset of every candidate's
+            # evidence, so avoid scanning by_name or computing _evidence_of.
+            return (by_name[0] if len(by_name) == 1 else None), "INFERRED", 0.95
+        ns_chain = bool(rc.get("ns_qualified"))
+        qkey = (callee, tuple(names[:-1]), ns_chain)
+        if qkey in qualified_target_cache:
+            return qualified_target_cache[qkey], "INFERRED", 0.95
+        qualifiers = set(names[:-1])
         candidates = [
             c for c in by_name
             if qualifiers <= _evidence_of(c)
@@ -373,7 +417,9 @@ def resolve_markdown_mentions(
                 return set(wanted) <= evidence
 
             candidates = [c for c in by_name if _dropped(c)]
-        return (candidates[0] if len(candidates) == 1 else None), "INFERRED", 0.95
+        resolved = candidates[0] if len(candidates) == 1 else None
+        qualified_target_cache[qkey] = resolved
+        return resolved, "INFERRED", 0.95
 
     def _method_owner(node_id: str) -> str | None:
         """The class that owns *node_id*, when it is a method and not a function."""
@@ -412,6 +458,10 @@ def resolve_markdown_mentions(
         and n.get("source_file") and _is_file_node(n)
     }
     citable_files = set(code_file_nodes)
+    citable_by_base: dict[str, list[str]] = {}
+    for sf in citable_files:
+        citable_by_base.setdefault(os.path.basename(sf), []).append(sf)
+    citable_suffix_cache: dict[str, str | None] = {}
     # Detect path mixing in partial rebuilds (absolute doc vs relative corpus).
     corpus_has_relative_paths = any(not os.path.isabs(sf) for sf in citable_files)
     cited_files: dict[str, set[str]] = {}
@@ -434,6 +484,8 @@ def resolve_markdown_mentions(
                 str(cited), doc, citable_files,
                 form_mismatch=os.path.isabs(doc) and corpus_has_relative_paths,
                 scan_root=root,
+                by_basename=citable_by_base,
+                suffix_cache=citable_suffix_cache,
             )
         if source_file is not None:
             cited_files.setdefault(caller, set()).add(source_file)
@@ -452,6 +504,8 @@ def resolve_markdown_mentions(
                 cited, doc, citable_files,
                 form_mismatch=os.path.isabs(doc) and corpus_has_relative_paths,
                 scan_root=root,
+                by_basename=citable_by_base,
+                suffix_cache=citable_suffix_cache,
             )
         else:
             target_file = _match_file_link(

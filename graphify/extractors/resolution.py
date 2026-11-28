@@ -1397,6 +1397,18 @@ def _apply_symbol_resolution_facts(
     # and never let a member shadow a same-named top-level symbol.
     member_symbol_keys: set[tuple[Path, str]] = set()
 
+    # fork:perf - one _js_source_path per distinct source_file in this pass.
+    _sf_path_cache: dict[str, Path | None] = {}
+
+    def _source_path_cached(sf: str) -> Path | None:
+        if not sf:
+            return None
+        if sf in _sf_path_cache:
+            return _sf_path_cache[sf]
+        res = _js_source_path(sf, root)
+        _sf_path_cache[sf] = res
+        return res
+
     # Structural alias signatures are only members, never module bindings.
     if resolution_context_nodes:
         _fresh_node_ids = {n.get("id") for n in nodes if n.get("id")}
@@ -1406,7 +1418,7 @@ def _apply_symbol_resolution_facts(
             if (not nid or nid in _fresh_node_ids
                     or (node.get("metadata") or {}).get("kind") == "type_alias_method"):
                 continue
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = _source_path_cached(str(node.get("source_file", "")))
             if source_path is None or source_path in _fresh_paths:
                 continue
             raw_label = str(node.get("label", "")).strip()
@@ -1425,7 +1437,7 @@ def _apply_symbol_resolution_facts(
     for node in nodes:
         if (node.get("metadata") or {}).get("kind") == "type_alias_method":
             continue
-        source_path = _js_source_path(str(node.get("source_file", "")), root)
+        source_path = _source_path_cached(str(node.get("source_file", "")))
         if source_path is None:
             continue
         raw_label = str(node.get("label", "")).strip()
@@ -1464,7 +1476,7 @@ def _apply_symbol_resolution_facts(
     if facts.imports:
         declared: dict[tuple[Path, str], str] = {}
         for node in nodes:
-            node_path = _js_source_path(str(node.get("source_file") or ""), root)
+            node_path = _source_path_cached(str(node.get("source_file") or ""))
             if node_path is None:
                 continue
             label = str(node.get("label") or "").strip()
@@ -1479,7 +1491,7 @@ def _apply_symbol_resolution_facts(
         for edge in edges:
             if edge.get("relation") != "references":
                 continue
-            edge_source = _js_source_path(str(edge.get("source_file") or ""), root)
+            edge_source = _source_path_cached(str(edge.get("source_file") or ""))
             if edge_source is not None:
                 refs_by_source.setdefault(edge_source, []).append(edge)
         for fact in facts.imports:
@@ -4645,6 +4657,8 @@ def _go_import_path_for_file(
 
     module_dir: Path | None = None
     module_path: str | None = None
+    # fork:perf - directories with no go.mod above them are cached as None too.
+    walked: list[Path] = []
     for candidate in (directory, *directory.parents):
         if candidate in cache:
             cached = cache[candidate]
@@ -4653,6 +4667,7 @@ def _go_import_path_for_file(
             break
         go_mod = candidate / "go.mod"
         if not go_mod.is_file():
+            walked.append(candidate)
             continue
         try:
             match = re.search(
@@ -4665,6 +4680,9 @@ def _go_import_path_for_file(
         module_path = match.group(1) if match else None
         cache[candidate] = module_path
         break
+    if module_dir is None:
+        for d in walked:
+            cache[d] = None
 
     if not module_dir or not module_path:
         return None
@@ -4710,6 +4728,8 @@ def _resolve_go_type_references(
         label = str(node.get("label") or "")
         nid = node.get("id")
         if (not source_file or not label or not nid or nid not in contained
+                # fork:perf - only Go type definitions can be Go package types.
+                or effective_suffix(source_file).lower() != ".go"
                 or not _is_type_like_definition(node)):
             continue
         actual_path = actual_path_by_file.get(source_file, Path(source_file))

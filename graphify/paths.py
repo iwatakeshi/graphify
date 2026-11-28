@@ -546,6 +546,114 @@ def disambiguate_ambiguous_candidates(
         {c: candidate_files.get(c, "") for c in survivors},
     )
 
+
+# fork:perf - reusable index for disambiguate_ambiguous_candidates over one
+# shared candidate bucket (extract.py caches one per name); same answers.
+_AMBIGUOUS = object()
+
+
+class _ProximityIndex:
+    """O(path-depth) index for ``_path_proximity_winner`` over a fixed candidate set."""
+
+    __slots__ = ("_exact_file", "_exact_dir", "_by_prefix")
+
+    def __init__(self, cands: list[str], nid_to_file: dict[str, str]) -> None:
+        exact_file: dict[str, object] = {}
+        exact_dir: dict[tuple[str, ...], object] = {}
+        by_prefix: dict[tuple[str, ...], object] = {}
+        seen: set[str] = set()
+        for cid in cands:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            f = str(nid_to_file.get(cid, ""))
+            f_norm = f.replace("\\", "/")
+            exact_file[f_norm] = _AMBIGUOUS if f_norm in exact_file else cid
+            parts = _parent_parts(f)
+            exact_dir[parts] = _AMBIGUOUS if parts in exact_dir else cid
+            for k in range(1, len(parts) + 1):
+                pref = parts[:k]
+                prev = by_prefix.get(pref)
+                if prev is None:
+                    by_prefix[pref] = cid
+                elif prev is not _AMBIGUOUS:
+                    by_prefix[pref] = _AMBIGUOUS
+        self._exact_file = exact_file
+        self._exact_dir = exact_dir
+        self._by_prefix = by_prefix
+
+    def winner(self, call_site_file: str) -> str | None:
+        if not call_site_file:
+            return None
+        call_norm = str(call_site_file).replace("\\", "/")
+        hit = self._exact_file.get(call_norm)
+        if hit is not None:
+            return None if hit is _AMBIGUOUS else hit  # type: ignore[return-value]
+        call_parts = _parent_parts(call_norm)
+        hit = self._exact_dir.get(call_parts)
+        if hit is not None:
+            return None if hit is _AMBIGUOUS else hit  # type: ignore[return-value]
+        for k in range(len(call_parts), 0, -1):
+            hit = self._by_prefix.get(call_parts[:k])
+            if hit is not None:
+                return None if hit is _AMBIGUOUS else hit  # type: ignore[return-value]
+        return None
+
+
+class AmbiguousCandidateIndex:
+    """Reusable O(path-depth) equivalent of ``disambiguate_ambiguous_candidates``.
+
+    Built once per shared candidate bucket (e.g. a name defined in thousands of
+    files) so repeated calls resolve in O(directory depth) instead of O(K log K).
+    """
+
+    __slots__ = ("_single", "_test_cands", "_nontest_cands", "_test_idx", "_nontest_idx")
+
+    def __init__(self, candidates: list[str], nid_to_file: dict[str, str]) -> None:
+        if not candidates:
+            self._single: str | None = None
+            self._test_cands: list[str] = []
+            self._nontest_cands: list[str] = []
+            self._test_idx: _ProximityIndex | None = None
+            self._nontest_idx: _ProximityIndex | None = None
+            return
+        if len(candidates) == 1:
+            self._single = candidates[0]
+            self._test_cands = []
+            self._nontest_cands = []
+            self._test_idx = None
+            self._nontest_idx = None
+            return
+        self._single = None
+        test_cands = [c for c in candidates if _is_test_path(nid_to_file.get(c, ""))]
+        test_set = set(test_cands)
+        nontest_cands = [c for c in candidates if c not in test_set]
+        self._test_cands = test_cands
+        self._nontest_cands = nontest_cands
+        self._test_idx = _ProximityIndex(test_cands, nid_to_file) if len(test_cands) > 1 else None
+        self._nontest_idx = _ProximityIndex(nontest_cands, nid_to_file) if len(nontest_cands) > 1 else None
+
+    def resolve(self, call_site_file: str) -> str | None:
+        if self._single is not None:
+            return self._single
+        if _is_test_path(call_site_file):
+            if self._test_cands:
+                if len(self._test_cands) == 1:
+                    return self._test_cands[0]
+                assert self._test_idx is not None
+                return self._test_idx.winner(call_site_file)
+            survivors = self._nontest_cands
+            idx = self._nontest_idx
+        else:
+            survivors = self._nontest_cands
+            idx = self._nontest_idx
+        if len(survivors) == 1:
+            return survivors[0]
+        if not survivors:
+            return None
+        assert idx is not None
+        return idx.winner(call_site_file)
+
 # Bare directory name even when GRAPHIFY_OUT is an absolute path. Used by path
 # guards that walk parents looking for the output directory by name.
 GRAPHIFY_OUT_NAME = os.path.basename(os.path.normpath(GRAPHIFY_OUT))

@@ -106,7 +106,7 @@ from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
-from graphify.paths import disambiguate_ambiguous_candidates
+from graphify.paths import AmbiguousCandidateIndex, disambiguate_ambiguous_candidates
 
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 
@@ -5100,12 +5100,15 @@ def _rewire_unique_stub_nodes(
     """Map unresolved no-source stubs to a unique real definition with the same label."""
     scan_root = Path(root).resolve() if root is not None else None
     crate_by_dir: dict[Path, str | None] = {}
+    crate_by_source: dict[str, str | None] = {}  # fork:perf
 
     def crate_of(source_file: str) -> str | None:
         """The crate a Rust file belongs to: its nearest Cargo.toml with a package
         name, looking no higher than the scan root. A file under none has no crate."""
         if not source_file:
             return None
+        if source_file in crate_by_source:
+            return crate_by_source[source_file]
         path = Path(source_file)
         if not path.is_absolute() and scan_root is not None:
             path = scan_root / path
@@ -5125,6 +5128,7 @@ def _rewire_unique_stub_nodes(
             directory = directory.parent
         for seen in walked:  # every directory below a hit shares its crate
             crate_by_dir[seen] = crate
+        crate_by_source[source_file] = crate
         return crate
 
     # The crates the corpus contains: a `use` naming one of these is an edge to
@@ -5144,6 +5148,7 @@ def _rewire_unique_stub_nodes(
     # and every index keeps node order, so results are unchanged.
     _resolved_sources: dict[str, Path] = {}
     _nodes_by_path: dict[Path, list[tuple[int, dict]]] | None = None
+    _rust_file_nodes_by_path: dict[Path, list[tuple[int, dict]]] | None = None
     _rust_lib_nodes: list[dict] | None = None
 
     def _source_path(source_file: object) -> Path:
@@ -5166,27 +5171,44 @@ def _rewire_unique_stub_nodes(
                     _source_path(node.get("source_file")), []).append((position, node))
         return _nodes_by_path.get(path, [])
 
+    def _rust_file_nodes_at(path: Path) -> list[tuple[int, dict]]:
+        nonlocal _rust_file_nodes_by_path
+        if _rust_file_nodes_by_path is None:
+            _rust_file_nodes_by_path = {}
+            for position, node in enumerate(nodes):
+                sf = str(node.get("source_file", ""))
+                if sf.endswith(".rs") and node.get("label") == os.path.basename(sf):
+                    _rust_file_nodes_by_path.setdefault(
+                        _source_path(sf), []).append((position, node))
+        return _rust_file_nodes_by_path.get(path, [])
+
     def _module_file_for_name(source_file: object, module: str) -> bool:
         path = Path(str(source_file or ""))
         if path.name == "mod.rs":
             return path.parent.name == module
         return path.stem == module
 
+    _module_file_cache: dict[tuple[Path, str], list[dict]] = {}
+
     def _module_file_nodes(directory: Path, module: str) -> list[dict]:
+        key = (directory, module)
+        cached = _module_file_cache.get(key)
+        if cached is not None:
+            return cached
         expected = {
             (directory / f"{module}.rs").resolve(),
             (directory / module / "mod.rs").resolve(),
         }
         hits = sorted(
-            (entry for path in expected for entry in _nodes_at(path)),
+            (entry for path in expected for entry in _rust_file_nodes_at(path)),
             key=lambda entry: entry[0],
         )
-        return [
+        res = [
             node for _, node in hits
-            if str(node.get("source_file", "")).endswith(".rs")
-            and _module_file_for_name(node.get("source_file"), module)
-            and node.get("label") == Path(str(node.get("source_file", ""))).name
+            if _module_file_for_name(node.get("source_file"), module)
         ]
+        _module_file_cache[key] = res
+        return res
 
     declared_modules_by_file: dict[Path, set[str]] = {}
 
@@ -5402,8 +5424,10 @@ def _rewire_unique_stub_nodes(
     reexports: dict[tuple[str, str], set[str]] = {}
     for edge in edges:
         info = edge.get("_rust_pub_use")
+        if not isinstance(info, dict):
+            continue
         owner = crate_of(str(edge.get("source_file", "")))
-        if not isinstance(info, dict) or owner is None:
+        if owner is None:
             continue
         root = str(info.get("root", ""))
         if root != "crate":
@@ -14038,6 +14062,21 @@ def extract(
     _csharp_outer_type: dict[str, str] | None = None  # nested type nid -> outer type label, built on first use
     _csharp_overload_cache: dict = {}  # filled on first use (#4584)
     _jvm_index = None  # built on first Kotlin/Java bare call (#4935)
+    # fork:perf - cache language-family filtering and ambiguous-candidate
+    # proximity indexes per (callee, caller_family) bucket; otherwise every call
+    # to a name shared by thousands of definitions scans and scores all of them,
+    # O(calls x defs-per-name).
+    _sf_lang_family_cache: dict[object, str | None] = {}
+
+    def _cached_lang_family(sf: object) -> str | None:
+        if sf in _sf_lang_family_cache:
+            return _sf_lang_family_cache[sf]
+        fam = _lang_family(sf)
+        _sf_lang_family_cache[sf] = fam
+        return fam
+
+    _family_candidates_cache: dict[tuple[str, str], list[str]] = {}
+    _ambiguous_index_cache: dict[int, AmbiguousCandidateIndex] = {}
     for rc in all_raw_calls:
         if rc.get("_ambiguous_python_import"):
             continue
@@ -14143,22 +14182,26 @@ def extract(
         # case-insensitive-language definitions — so a Python `Path()` call can never
         # resolve to a shell `PATH` node (#1581).
         candidates = global_label_to_nids.get(callee, [])
+        is_raw_bucket = bool(candidates)
         if not candidates and _lang_is_case_insensitive(rc.get("source_file")):
             candidates = global_label_to_nids_ci.get(callee.lower(), [])
+            is_raw_bucket = False
         if python_import_files is not None:
             candidates = [
                 candidate for candidate in candidates
                 if _js_source_path(nid_to_source_file.get(candidate, ""), root) in python_import_files
             ]
+            is_raw_bucket = False
         if rc.get("language") == "go":
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
+            is_raw_bucket = False
         if not candidates:
             continue
         # A bare Kotlin call has no `lang` tag and no argument count; it can still
         # reach a Java class's overloads (a subclass calling `run(1)`), so the JVM
         # family collapses them too and the first declared stands for the name.
         if (
-            (rc.get("lang") in ("csharp", "java") or _lang_family(rc.get("source_file")) == "jvm")
+            (rc.get("lang") in ("csharp", "java") or _cached_lang_family(rc.get("source_file")) == "jvm")
             and not rc.get("csharp_new")
             and len(candidates) > 1
         ):
@@ -14169,6 +14212,7 @@ def extract(
             candidates = _csharp_collapse_overloads(
                 candidates, rc.get("arity"), _csharp_overload_cache
             )
+            is_raw_bucket = False
         if rc.get("csharp_new") or rc.get("lang") == "csharp":
             # An enum member or a field/property is never a valid call target
             # either — not just never what `new X()` constructs. A bare call
@@ -14187,6 +14231,7 @@ def extract(
                         if e.get("relation") == "method"
                     }
                 candidates = [c for c in candidates if c not in _csharp_method_owner]
+            is_raw_bucket = False
             if not candidates:
                 continue
         # A call rescued from an annotation stub (#3888): the caller's own file
@@ -14207,6 +14252,7 @@ def extract(
             if scoped in candidates:
                 candidates = [scoped]
                 stub_scope_hit = True
+                is_raw_bucket = False
         # Cross-language guard: never bind a call to a definition in a different
         # language family. Name-only matching was resolving a TSX callback passed
         # by name to a same-named Kotlin method in the Android half of the repo
@@ -14215,13 +14261,25 @@ def extract(
         # non-code nodes) are kept, preserving the previous permissive behavior;
         # real interop pairs (Kotlin↔Java, C↔C++↔ObjC, JS↔TS) share a family and
         # still resolve.
-        caller_family = _lang_family(rc.get("source_file"))
+        caller_family = _cached_lang_family(rc.get("source_file"))
         if caller_family is not None:
-            candidates = [
-                c for c in candidates
-                if (candidate_family := _lang_family(nid_to_source_file.get(c))) is None
-                or candidate_family == caller_family
-            ]
+            if is_raw_bucket:
+                fkey = (callee, caller_family)
+                cached_cands = _family_candidates_cache.get(fkey)
+                if cached_cands is None:
+                    cached_cands = [
+                        c for c in candidates
+                        if (candidate_family := _cached_lang_family(nid_to_source_file.get(c))) is None
+                        or candidate_family == caller_family
+                    ]
+                    _family_candidates_cache[fkey] = cached_cands
+                candidates = cached_cands
+            else:
+                candidates = [
+                    c for c in candidates
+                    if (candidate_family := _cached_lang_family(nid_to_source_file.get(c))) is None
+                    or candidate_family == caller_family
+                ]
             if not candidates:
                 continue
         # Imported Go selectors carry exact package evidence. External package
@@ -14235,6 +14293,7 @@ def extract(
                     nid_to_source_file.get(candidate, ""), root, _go_module_cache
                 ) == import_path
             ]
+            is_raw_bucket = False
             if not candidates:
                 continue
             go_exact_import = True
@@ -14252,6 +14311,7 @@ def extract(
                 candidate for candidate in candidates
                 if _elixir_modules_by_file.get(nid_to_source_file.get(candidate, ""), set()) & scope
             ]
+            is_raw_bucket = False
             if not candidates:
                 continue
         caller = rc["caller_nid"]
@@ -14272,6 +14332,7 @@ def extract(
             candidates = _jvm_reachable_candidates(
                 candidates, caller, callee, _jvm_index, imported_symbols
             )
+            is_raw_bucket = False
             if not candidates:
                 continue
 
@@ -14331,15 +14392,21 @@ def extract(
             # matches only when they too collapse to a single target. Without a
             # unique evidence-backed pick we skip, preserving the #543 guard
             # against over-connecting common short names (log, execute, find).
-            symbol_matches = [c for c in candidates if c in imported_symbols]
+            symbol_matches = (
+                [c for c in candidates if c in imported_symbols]
+                if imported_symbols else []
+            )
             if len(symbol_matches) == 1:
                 tgt = symbol_matches[0]
                 has_import_evidence = True
             else:
-                module_matches = [
-                    c for c in candidates
-                    if (cf := nid_to_file_nid.get(c)) is not None and cf in imported_modules
-                ]
+                module_matches = (
+                    [
+                        c for c in candidates
+                        if (cf := nid_to_file_nid.get(c)) is not None and cf in imported_modules
+                    ]
+                    if imported_modules else []
+                )
                 if len(module_matches) == 1:
                     tgt = module_matches[0]
                     # Module-level import evidence only proves the caller pulled in
@@ -14372,11 +14439,20 @@ def extract(
                             continue
                         tgt = nested[0]
                     else:
-                        tgt = disambiguate_ambiguous_candidates(
-                            candidates,
-                            {c: nid_to_source_file.get(c, "") for c in candidates},
-                            rc.get("source_file", ""),
-                        )
+                        if is_raw_bucket:
+                            cid_key = id(candidates)
+                            amb_idx = _ambiguous_index_cache.get(cid_key)
+                            if amb_idx is None:
+                                amb_idx = _ambiguous_index_cache[cid_key] = AmbiguousCandidateIndex(
+                                    candidates, nid_to_source_file
+                                )
+                            tgt = amb_idx.resolve(rc.get("source_file", ""))
+                        else:
+                            tgt = disambiguate_ambiguous_candidates(
+                                candidates,
+                                {c: nid_to_source_file.get(c, "") for c in candidates},
+                                rc.get("source_file", ""),
+                            )
                         if tgt is None:
                             continue
                     has_import_evidence = False

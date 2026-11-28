@@ -172,7 +172,7 @@ def _resolve(plugin: LanguagePlugin, per_file: list, all_nodes: list, all_edges:
             if imp.target is None or imp.name is None:
                 return set()   # from outside the corpus, or a module, not a type
             return {t for k in files.find(imp.target) for t in types_in.get((k, imp.name), ())}
-        return set(types_named.get(name, ()))
+        return types_named.get(name, set())
 
     def add_call(caller: str, target: str, rc: dict, *, confidence: str, context: str,
                  replace_label: str | None = None) -> None:
@@ -234,7 +234,7 @@ def _resolve(plugin: LanguagePlugin, per_file: list, all_nodes: list, all_edges:
             owners = types_for(type_name, file_imports)
             if len(owners) != 1:
                 continue
-            hits = methods.get((owners.pop(), f".{callee}()"), set())
+            hits = methods.get((next(iter(owners)), f".{callee}()"), set())
             if len(hits) == 1:
                 add_call(caller, next(iter(hits)), rc, confidence="INFERRED",
                          context="typed_receiver" if receiver_type else "static_call")
@@ -261,7 +261,7 @@ def _resolve(plugin: LanguagePlugin, per_file: list, all_nodes: list, all_edges:
                 continue
             owners = types_for(label, file_imports)
             if len(owners) == 1:
-                edge[end] = owners.pop()
+                edge[end] = next(iter(owners))
                 retargeted = True
     if retargeted:
         referenced = {e.get("source") for e in all_edges} | {e.get("target") for e in all_edges}
